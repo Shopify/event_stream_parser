@@ -1,17 +1,28 @@
 # frozen_string_literal: true
 
 require 'test_helper'
-require 'minitest/mock'
-require 'strscan'
 
 describe EventStreamParser::Parser do
   it 'keeps delimiter scan work linear across incomplete chunks' do
     work = [32, 128].map do |count|
       parser = EventStreamParser::Parser.new
-      scanned_bytes { count.times { parser.feed('x' * 1024) } }
+      scanned_bytes(parser) { count.times { parser.feed('x' * 1024) } }
     end
 
-    assert_operator(scanned_bytes { StringScanner.new('x').scan_until(/[\r\n]/) }, :>, 0)
+    parser = EventStreamParser::Parser.new
+    assert_operator(scanned_bytes(parser) { parser.feed("x\n") }, :>, 0)
+    # Chunks without a line end are not searched, so both counts are 0. Searching
+    # the whole buffer again for each chunk would make the second about 16 times the first.
+    assert_operator work.last, :<=, work.first * 4
+  end
+
+  it 'keeps delimiter scan work linear in the lines of one chunk' do
+    work = [1_000, 4_000].map do |count|
+      parser = EventStreamParser::Parser.new
+      scanned_bytes(parser) { parser.feed("data: x\n\n" * count) { nil } }
+    end
+
+    assert_operator work.first, :>, 0
     assert_operator work.last, :<=, work.first * 4
   end
 
@@ -183,6 +194,44 @@ describe EventStreamParser::Parser do
     assert_equal [['', 'hello', '', nil]], parse_chunks(chunks)
   end
 
+  it 'ends lines at CRLF, a lone CR and a lone LF, wherever chunks split them' do
+    input = "data: a\r\n\ndata: b\n\rdata: c\r\r\ndata: d\n\r\n\n"
+    expected = [['', 'a', '', nil], ['', 'b', '', nil], ['', 'c', '', nil], ['', 'd', '', nil]]
+
+    assert_equal expected, parse_chunks([input])
+    (0..input.bytesize).each do |split|
+      assert_equal expected, parse_chunks([input.byteslice(0, split), input.byteslice(split..-1)])
+    end
+  end
+
+  it 'keeps binary bytes and NUL in lines of a binary stream' do
+    chunks = ["data: \xFF\x00\xFE\r".b, "\ndata: \x80\r\r".b]
+
+    events = parse_chunks(chunks)
+
+    assert_equal [['', "\xFF\x00\xFE\n\x80".b, '', nil]], events
+    assert_equal Encoding::ASCII_8BIT, events.first[1].encoding
+  end
+
+  it 'resumes at the right byte after multibyte lines when a callback breaks' do
+    parser = EventStreamParser::Parser.new
+    events = []
+    parser.feed("data: café\r\n\ndata: 茶\r\rdata: ünï\n\n") do |*event|
+      events << event
+      break
+    end
+    parser.feed('') { |*event| events << event }
+
+    assert_equal [['', 'café', '', nil], ['', '茶', '', nil], ['', 'ünï', '', nil]], events
+  end
+
+  it 'raises for a buffer whose encoding is not ASCII-compatible, as a regexp search does' do
+    parser = EventStreamParser::Parser.new
+
+    assert_raises(Encoding::CompatibilityError) { parser.feed("data: x\n\n".encode(Encoding::UTF_16LE)) }
+    assert_raises(Encoding::CompatibilityError) { parser.feed('') }
+  end
+
   it 'returns nil after normally completed feeds' do
     parser = EventStreamParser::Parser.new
 
@@ -198,19 +247,20 @@ describe EventStreamParser::Parser do
     events
   end
 
-  # Counts the bytes that each line search offers its scanner, only while the block runs.
-  def scanned_bytes(&block)
+  # Sums the bytes that each search for a line end reads, up to the line end it
+  # finds or to the end of the buffer.
+  def scanned_bytes(parser)
     scanned = 0
-    new_scanner = StringScanner.method(:new)
-    counting_scanner = lambda do |string|
-      scanner = new_scanner.call(string)
-      scanner.define_singleton_method(:scan_until) do |pattern|
-        scanned += rest_size
-        super(pattern)
+    parser.define_singleton_method(:searchable_buffer) do
+      buffer, encoding, feeds = super()
+      buffer.define_singleton_method(:index) do |pattern, start|
+        found = super(pattern, start)
+        scanned += (found ? found + 1 : bytesize) - start
+        found
       end
-      scanner
+      [buffer, encoding, feeds]
     end
-    StringScanner.stub(:new, counting_scanner, &block)
+    yield
     scanned
   end
 

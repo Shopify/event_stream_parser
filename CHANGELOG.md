@@ -1,5 +1,7 @@
 # Unreleased
 
+- Split lines without StringScanner, so strscan is no longer loaded
+
 # 1.0.2
 
 - Skip retry values that do not fit in 64 bits
