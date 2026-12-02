@@ -1,5 +1,7 @@
 # Unreleased
 
+# 1.0.3
+
 - Split lines without StringScanner, so strscan is no longer loaded
 
 # 1.0.2
