@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require 'strscan'
 require 'event_stream_parser/version'
 
 module EventStreamParser
@@ -16,6 +15,10 @@ module EventStreamParser
     # Largest value of an unsigned 64-bit integer, as digits.
     MAX_RECONNECTION_TIME_DIGITS = '18446744073709551615'
     private_constant :MAX_RECONNECTION_TIME_DIGITS
+
+    LINE_END = /[\r\n]/.freeze
+    LINE_FEED = "\n".ord
+    private_constant :LINE_END, :LINE_FEED
 
     def initialize
       ##
@@ -33,9 +36,12 @@ module EventStreamParser
       @processed_bytes = 0
       @buffer_scanned = true
       @last_delimiter = nil
+      # Counts calls, so a line search can tell that a feed call from its block changed the buffer.
+      @feeds = 0
     end
 
     def feed(chunk, &proc)
+      @feeds += 1
       # A block that left the last call early, or that makes this call, leaves processed lines in the buffer.
       drop_processed_lines
       @buffer << chunk
@@ -76,15 +82,35 @@ module EventStreamParser
     private
 
     def scan_lines(&proc)
-      scanner = StringScanner.new(@buffer)
-      while (line = scanner.scan_until(/\r\n|\r|\n/))
-        @processed_bytes = scanner.pos
-        line.chomp!
-        @last_delimiter = scanner.matched
+      buffer, encoding, feeds = searchable_buffer
+      while (line_end = buffer.index(LINE_END, @processed_bytes))
+        line = buffer.byteslice(@processed_bytes, line_end - @processed_bytes).force_encoding(encoding)
+        @last_delimiter = delimiter_at(buffer, line_end)
+        @processed_bytes = line_end + @last_delimiter.bytesize
         process_line(line, &proc)
         # A feed call from the block moves the unprocessed bytes to the front.
-        scanner.pos = @processed_bytes
+        buffer, encoding, feeds = searchable_buffer unless feeds == @feeds
       end
+    end
+
+    # A CR followed by an LF ends the line as one CRLF pair.
+    def delimiter_at(buffer, line_end)
+      if buffer.getbyte(line_end) == LINE_FEED
+        "\n"
+      elsif buffer.getbyte(line_end + 1) == LINE_FEED
+        "\r\n"
+      else
+        "\r"
+      end
+    end
+
+    # Before Ruby 3.2, a multibyte string can only be searched from a character
+    # offset, which takes linear time to find. A binary copy is searched by byte.
+    def searchable_buffer
+      # Raises, as a search of the buffer would, for an invalid byte sequence or
+      # an encoding that is not ASCII-compatible.
+      LINE_END.match?(@buffer)
+      [@buffer.b, @buffer.encoding, @feeds]
     end
 
     # Removing each line from the front as it is read would copy the rest of the buffer every time.
